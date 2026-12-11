@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Process GoodReader email export into format accepted by `extract_dictation.py`."""
+"""Process GoodReader annotations into format accepted by `extract_dictation.py`.
+
+Input is either GoodReader's emailed annotation summary (`.eml` or `.txt`)
+or the annotated PDF itself, whose highlights and notes are read directly.
+"""
 
 __author__ = "Joseph Reagle"
 __copyright__ = "Copyright (C) 2009-2023 Joseph Reagle"
@@ -23,6 +27,7 @@ from pathlib import Path  # https://docs.python.org/3/library/pathlib.html
 # and then `pip uninstall pyenchant; pip install pyenchant`
 import enchant
 import enchant.checker
+import pymupdf  # https://pymupdf.readthedocs.io/
 import roman
 
 # https://pypi.org/project/Send2Trash/
@@ -248,6 +253,95 @@ def restore_lost_spaces(text: str) -> str:
     return str(checker.get_text())  # str() for typing
 
 
+# Annotation colors as RGB, named as GoodReader names them in its export.
+COLORS: dict[str, tuple[float, float, float]] = {
+    "yellow": (1.0, 1.0, 0.0),
+    "cyan": (0.0, 1.0, 1.0),
+    "green": (0.0, 1.0, 0.0),
+    "magenta": (1.0, 0.0, 1.0),
+    "red": (1.0, 0.0, 0.0),
+    "blue": (0.0, 0.0, 1.0),
+    "orange": (1.0, 0.5, 0.0),
+}
+
+
+def nearest_color(rgb: list[float] | tuple[float, ...] | None) -> str:
+    """Name the color closest to `rgb`; yellow if there is none.
+
+    >>> nearest_color([0.0, 1.0, 1.0])
+    'cyan'
+    >>> nearest_color([0.98, 0.80, 0.35])  # Preview's #FACD5A
+    'yellow'
+    >>> nearest_color(None)
+    'yellow'
+    """
+    if not rgb or len(rgb) != 3:
+        return "yellow"
+    return min(
+        COLORS,
+        key=lambda name: sum((a - b) ** 2 for a, b in zip(COLORS[name], rgb)),
+    )
+
+
+def highlight_text(page: pymupdf.Page, annot: pymupdf.Annot) -> str:
+    """Return the words under a highlight, line by line.
+
+    Each quad covers one highlighted line; a word counts if most of it is
+    inside, so neighbors that merely touch the quad are left out. A word
+    hyphenated at a line's end is rejoined ("surveil-lance"), so that
+    `remove_junk_hyphens` can then decide whether to keep the hyphen.
+    """
+    words = page.get_text("words", sort=True)
+    vertices = annot.vertices or []
+    text = ""
+    for i in range(0, len(vertices) - 3, 4):
+        quad = pymupdf.Quad(vertices[i : i + 4]).rect
+        line = " ".join(
+            word[4]
+            for word in words
+            if (pymupdf.Rect(word[:4]) & quad).get_area()
+            > 0.5 * pymupdf.Rect(word[:4]).get_area()
+        )
+        if not line:
+            continue
+        hyphenated = re.search(r"\w-$", text)  # previous line ended mid-word
+        text += line if not text or hyphenated else " " + line
+    return text
+
+
+def pdf_to_goodreader_text(pdf_fn: Path) -> str:
+    """Read a PDF's highlights and notes as GoodReader's export text."""
+    lines: list[str] = []
+    with pymupdf.open(pdf_fn) as doc:
+        for page in doc:
+            label = page.get_label()
+            header = f"--- Page {label} ---"
+            if not label or not RE_PAGE_NUM.match(header):
+                header = f"--- Page {page.number + 1} ---"
+            entries: list[str] = []
+            annots = sorted(page.annots(), key=lambda a: (a.rect.y0, a.rect.x0))
+            for annot in annots:
+                kind = annot.type[1]
+                color = nearest_color(annot.colors.get("stroke"))
+                author = annot.info.get("title") or "reader"
+                content = (annot.info.get("content") or "").strip()
+                if kind == "Highlight":
+                    entries.append(
+                        f"Highlight ({color}), {author}:\n"
+                        + highlight_text(page, annot)
+                    )
+                    if content:  # a note typed on the highlight
+                        entries.append(f"Note ({color}), {author}:\n{content}")
+                elif kind in {"Text", "FreeText"} and content:
+                    entries.append(f"Note ({color}), {author}:\n{content}")
+                else:
+                    logging.warning(f"skipping {kind} on page {page.number + 1}")
+            if entries:
+                lines.append(header)
+                lines.extend(entries)
+    return "\n\n".join(lines) + "\n"
+
+
 def _get_group_n(regex: re.Pattern, text: str, number: int) -> str | None:
     """Match function -- for typing."""
     match = regex.search(text)
@@ -258,7 +352,8 @@ def process_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Process arguments."""
     # https://docs.python.org/3/library/argparse.html
     arg_parser = argparse.ArgumentParser(
-        description="""Format (emailed) GoodRead annotation for use with
+        description="""Format GoodReader annotations (an emailed summary, or the
+        annotated PDF itself) for use with
         extract_dictation.py in
             https://github.com/reagle/thunderdell
         """
@@ -350,6 +445,10 @@ def main(args: argparse.Namespace | None = None) -> None:
             if not text:
                 raise ValueError("No text content found in the email.")
             logging.debug(f"TEXT IS:\n ```{text}```")
+        elif file_name.suffix.lower() == ".pdf":
+            text = pdf_to_goodreader_text(file_name)
+            if not text.strip():
+                raise ValueError(f"No highlights or notes found in {file_name}.")
         else:
             text = file_name.read_text()
         new_text = process_text(args, text)

@@ -26,6 +26,9 @@ dependencies = [
     "mastodon.py",
     "praw",
     "pyenchant",
+    # Capped below 2.0: v2 pulls in onnxruntime (for layout analysis), which
+    # lacks wheels for new Pythons; 1.x has no dependencies and suffices here.
+    "pymupdf>=1.24,<2",
     "python-dotenv",
     "requests",
     "roman",

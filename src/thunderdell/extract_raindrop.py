@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Process raindrop.io export into format accepted by `extract_dictation.py`."""
+"""Process raindrop.io highlights into format accepted by `extract_dictation.py`.
+
+Highlights come either from per-article export files or, with `--api`, straight
+from the raindrop.io API: every bookmark with highlights outside the `done`
+collection is logged, then (after confirmation) moved into `done`.
+"""
 
 __author__ = "Joseph Reagle"
 __copyright__ = "Copyright (C) 2009-2023 Joseph Reagle"
 __license__ = "GLPv3"
-__version__ = "1.0"
+__version__ = "1.1"
 
 # TODO: 2024-10-18 : add DOI ability since some papers are web pages
 
@@ -15,13 +20,19 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+from typing import Any
 
+import requests
 from send2trash import send2trash  # type: ignore
 
+import thunderdell.utils.web as uw
 from thunderdell import busy
 
 HOME = Path.home()
 URL_RE = re.compile(r"https?://\S+")
+API_BASE = "https://api.raindrop.io/rest/v1"
+DONE_COLLECTION = "done"
+PER_PAGE = 50  # API maximum
 
 
 def process_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -43,12 +54,28 @@ def process_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     # positional arguments
     arg_parser.add_argument(
         "file_names",
-        nargs="+",
+        nargs="*",
         type=Path,
         metavar="FILE_NAMES",
         help="One or more raindrop.io export files to process.",
     )
     # optional arguments
+    arg_parser.add_argument(
+        "-a",
+        "--api",
+        action="store_true",
+        default=False,
+        help=f"Fetch highlights from the raindrop.io API (token RAINDROP_TOKEN)\n"
+        f"for bookmarks not in collection '{DONE_COLLECTION}', then offer\n"
+        f"to move them there.",
+    )
+    arg_parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="With --api, print what would be logged; log and move nothing.",
+    )
     arg_parser.add_argument(
         "-L",
         "--log-to-file",
@@ -67,6 +94,8 @@ def process_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--version", action="version", version=f"%(prog)s {__version__}"
     )
     args = arg_parser.parse_args(argv)  # Use provided argv or sys.argv[1:]
+    if not args.api and not args.file_names:
+        arg_parser.error("give FILE_NAMES or --api")
 
     # Configure logging
     log_level = max(
@@ -146,6 +175,11 @@ def process_single_file(args: argparse.Namespace, file_path: Path) -> bool:
             comment_lines.append(f", {line}")
 
     text = "\n".join(comment_lines)
+    return log_entry(args, url, text)
+
+
+def log_entry(args: argparse.Namespace, url: str, text: str) -> bool:
+    """Scrape URL and log it with comment text to the mindmap; True if logged."""
     logging.debug(f"Generated comment text:\n{text}")
 
     # Open URL in browser and process with busy.py logic
@@ -164,6 +198,153 @@ def process_single_file(args: argparse.Namespace, file_path: Path) -> bool:
     return True
 
 
+def one_line(text: str | None) -> str:
+    """Collapse whitespace (including newlines) so text fits on one line."""
+    return " ".join((text or "").split())
+
+
+def undone_raindrop_ids(
+    highlights: list[dict[str, Any]], done_ids: set[int]
+) -> list[int]:
+    """Return IDs of bookmarks with highlights that are not in done_ids.
+
+    Order is first appearance.
+
+    >>> undone_raindrop_ids(
+    ...     [{"raindropRef": r} for r in (2, 1, 2, 3)],
+    ...     {1},
+    ... )
+    [2, 3]
+    """
+    ids: dict[int, None] = {}
+    for highlight in highlights:
+        if highlight["raindropRef"] not in done_ids:
+            ids.setdefault(highlight["raindropRef"], None)
+    return list(ids)
+
+
+def raindrop_comment(raindrop: dict[str, Any]) -> str:
+    r"""Turn a bookmark's note and highlights into busy comment text.
+
+    Highlights become excerpt lines, each followed by its note as ", note";
+    the bookmark's own note comes first, also as ", note".
+
+    >>> print(raindrop_comment({
+    ...     "note": "Overall\nthoughts",
+    ...     "highlights": [
+    ...         {"text": "second", "note": "", "created": "2024-02-02"},
+    ...         {"text": "first\nline", "note": "why", "created": "2024-01-01"},
+    ...     ],
+    ... }))
+    <BLANKLINE>
+    , Overall thoughts
+    first line
+    , why
+    second
+    """
+    lines = [""]  # Start with an empty line for potential summary
+    if note := one_line(raindrop.get("note")):
+        lines.append(f", {note}")
+    highlights = sorted(
+        raindrop.get("highlights") or [], key=lambda h: h.get("created", "")
+    )
+    for highlight in highlights:
+        if text := one_line(highlight.get("text")):
+            lines.append(text)
+        if note := one_line(highlight.get("note")):
+            lines.append(f", {note}")
+    return "\n".join(lines)
+
+
+def api_get(session: requests.Session, path: str, **params: Any) -> dict[str, Any]:
+    """GET a raindrop.io API path and return its JSON."""
+    response = session.get(f"{API_BASE}/{path}", params=params, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def fetch_highlights(
+    session: requests.Session, collection_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Return every highlight in the account (or one collection), paging."""
+    path = "highlights" if collection_id is None else f"highlights/{collection_id}"
+    highlights: list[dict[str, Any]] = []
+    page = 0
+    while True:
+        items = api_get(session, path, page=page, perpage=PER_PAGE)["items"]
+        highlights.extend(items)
+        logging.info(f"{path} page {page}: {len(items)} items")
+        if len(items) < PER_PAGE:
+            return highlights
+        page += 1
+
+
+def find_done_collection(session: requests.Session) -> int:
+    """Return the ID of the collection titled DONE_COLLECTION."""
+    collections = (
+        api_get(session, "collections")["items"]
+        + api_get(session, "collections/childrens")["items"]
+    )
+    for collection in collections:
+        if collection["title"].casefold() == DONE_COLLECTION:
+            return collection["_id"]
+    raise SystemExit(f"No raindrop.io collection named '{DONE_COLLECTION}'")
+
+
+def move_to_done(session: requests.Session, raindrop_id: int, done_id: int) -> None:
+    """Move a bookmark into the done collection."""
+    response = session.put(
+        f"{API_BASE}/raindrop/{raindrop_id}",
+        json={"collection": {"$id": done_id}},
+        timeout=30,
+    )
+    response.raise_for_status()
+
+
+def process_api(args: argparse.Namespace) -> None:
+    """Log highlights of bookmarks not yet done, then offer to move them to done."""
+    session = requests.Session()
+    session.headers["Authorization"] = f"Bearer {uw.get_credential('RAINDROP_TOKEN')}"
+
+    done_id = find_done_collection(session)
+    highlights = fetch_highlights(session)
+    done_ids = {h["raindropRef"] for h in fetch_highlights(session, done_id)}
+    raindrop_ids = undone_raindrop_ids(highlights, done_ids)
+    print(
+        f"{len(highlights)} highlights; {len(raindrop_ids)} bookmark(s) "
+        f"not in '{DONE_COLLECTION}'"
+    )
+
+    logged: list[dict[str, Any]] = []
+    for raindrop_id in raindrop_ids:
+        raindrop = api_get(session, f"raindrop/{raindrop_id}")["item"]
+        if raindrop.get("collection", {}).get("$id") == done_id:
+            continue
+        url, title = raindrop["link"], raindrop.get("title", "")
+        text = raindrop_comment(raindrop)
+        if args.dry_run:
+            count = len(raindrop.get("highlights") or [])
+            print(f"\n## {title} ({count} highlights)\n{url}{text}")
+            continue
+        if log_entry(args, url, text):
+            logged.append(raindrop)
+        else:
+            print(f"Not logged, left in place: {url} (rerun with -V for why)")
+    if not logged:
+        return
+
+    answer = input(
+        f"\nMove {len(logged)} bookmark(s) to '{DONE_COLLECTION}'? [y/N]: "
+    ).lower()
+    if answer != "y":
+        return
+    for raindrop in logged:
+        try:
+            move_to_done(session, raindrop["_id"], done_id)
+        except requests.RequestException as e:
+            print(f"Failed to move {raindrop['link']}: {e}")
+
+
 def main(args: argparse.Namespace | None = None) -> None:
     """Parse arguments, setup logging, and run."""
     if args is None:
@@ -171,6 +352,11 @@ def main(args: argparse.Namespace | None = None) -> None:
 
     logging.info("==================================")
     logging.info(f"Starting processing with args: {args}")
+
+    if args.api:
+        process_api(args)
+    if not args.file_names:
+        return
 
     # Only offer to trash files whose highlights were logged; failures are logged
     # below the default level, so say so here rather than lose them silently.

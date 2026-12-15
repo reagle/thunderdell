@@ -27,12 +27,21 @@ from send2trash import send2trash  # type: ignore
 
 import thunderdell.utils.web as uw
 from thunderdell import busy
+from thunderdell.change_case import sentence_case
+from thunderdell.formats.scrape.nytimes import title_from_url
+from thunderdell.utils.text import smart_to_markdown
 
 HOME = Path.home()
 URL_RE = re.compile(r"https?://\S+")
 API_BASE = "https://api.raindrop.io/rest/v1"
 DONE_COLLECTION = "done"
 PER_PAGE = 50  # API maximum
+# Titles of bot-check or error pages served instead of the article
+BAD_TITLE_RE = re.compile(
+    r"please hold|just a moment|attention required|access denied|are you a robot"
+    r"|unknown title|^\W*$",
+    re.IGNORECASE,
+)
 
 
 def process_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -178,8 +187,42 @@ def process_single_file(args: argparse.Namespace, file_path: Path) -> bool:
     return log_entry(args, url, text)
 
 
-def log_entry(args: argparse.Namespace, url: str, text: str) -> bool:
-    """Scrape URL and log it with comment text to the mindmap; True if logged."""
+def scrape_failed(title: str | None, url: str) -> bool:
+    """Return True if a scraped title is missing, a bot-check page, or the slug.
+
+    >>> scrape_failed("Please hold a moment… -", "https://x.com/a")
+    True
+    >>> scrape_failed("Ai college education",
+    ...     "https://www.nytimes.com/2026/12/14/opinion/ai-college-education.html?x=1")
+    True
+    >>> scrape_failed("Forget grit", "https://x.com/forget-grit-essay")
+    False
+    """
+    if not title or BAD_TITLE_RE.search(title):
+        return True
+    return title == title_from_url(url.split("?")[0])
+
+
+def clean_raindrop_title(title: str) -> str:
+    """Drop a section prefix and site suffix, then sentence-case.
+
+    >>> clean_raindrop_title("Opinion | Why Students Stopped Reading - The Times")
+    'Why students stopped reading'
+    >>> clean_raindrop_title("Forget Grit")
+    'Forget grit'
+    """
+    title = re.sub(r"^\w+ \| ", "", title.strip())  # "Opinion | "
+    title = re.sub(r" [-|–—] [^-|–—]{1,40}$", "", title)  # " - Site Name"
+    return sentence_case(smart_to_markdown(title)).strip()
+
+
+def log_entry(
+    args: argparse.Namespace, url: str, text: str, fallback_title: str = ""
+) -> bool:
+    """Scrape URL and log it with comment text to the mindmap; True if logged.
+
+    If the scraped title looks failed, use fallback_title (e.g., raindrop.io's).
+    """
     logging.debug(f"Generated comment text:\n{text}")
 
     # Open URL in browser and process with busy.py logic
@@ -188,6 +231,11 @@ def log_entry(args: argparse.Namespace, url: str, text: str) -> bool:
         scraper = busy.get_scraper(url, text)
         biblio = scraper.get_biblio()
         biblio["tags"] = "misc"  # default keyword
+        if fallback_title and scrape_failed(biblio.get("title"), url):
+            print(
+                f"Scraped title {biblio.get('title')!r} looks wrong; using Raindrop's"
+            )
+            biblio["title"] = clean_raindrop_title(fallback_title)
         if "excerpt" in biblio:
             del biblio["excerpt"]  # remove auto excerpt if present
         busy.log2mm(args, biblio)  # Pass args for potential publish flag etc.
@@ -326,7 +374,7 @@ def process_api(args: argparse.Namespace) -> None:
             count = len(raindrop.get("highlights") or [])
             print(f"\n## {title} ({count} highlights)\n{url}{text}")
             continue
-        if log_entry(args, url, text):
+        if log_entry(args, url, text, title):
             logged.append(raindrop)
         else:
             print(f"Not logged, left in place: {url} (rerun with -V for why)")
